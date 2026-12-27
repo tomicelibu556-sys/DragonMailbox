@@ -1,7 +1,7 @@
 # DragonMailbox v0 使用架构与多轮互批定案
 
 - **状态**：架构已定案，待放行第 1 步（真实 Edge 最小通路原型）Worker 实施
-- **文档路径约定**：本项目后续所有 Markdown 文档统一写入 `C:\Users\Lenovo\DragonMailbox\docs\`
+- **文档路径约定**：本项目后续所有 Markdown 文档统一写入 `docs/` 目录
 - **日期**：2026-12-27
 - **讨论参与方**：纸舟（本机 AGY） × 本机 Codex（`gpt-6.3-astra`）
 - **讨论历程**：
@@ -27,7 +27,7 @@
 ### 1.3 硬约束
 - **不改 AGY 本体**：AGY 是第三方现成 CLI，无法往 AGY Hub 内嵌页面或新增自定义 API。
 - **不造重运维常驻体系**：不靠后台模型常驻，不做主动健康监控探针；与长期记忆 `DragonMemory` 隔离（`DragonMemory` 仅存固定入口与冷启动约定）。
-- **复用已有启动壳定位**：本机已部署 `DragonHub`（`C:\Users\Lenovo\DragonHub`，Node.js 24+ 零依赖，带托盘、命名管道单实例与受保护停止）。
+- **复用已有启动壳定位**：本机已部署 `DragonHub`（Node.js 24+ 零依赖，带托盘、命名管道单实例与受保护停止）。
   - *实况校注*：讨论期间口述登录自启延迟为 30 秒；核对本机 `DragonHub v0.4.0` 实际配置为登录延迟 **20 秒 (`PT20S`) 且默认关闭**，后续对接以本机实况为准。
 
 ---
@@ -62,6 +62,8 @@
 
 ## 三、DragonMailbox v0 最终使用架构
 
+第二阶段的版本、恢复与写入契约详见 [Phase 2 核心详细设计](./phase2-core-design.md) 第三、四节。版本按整数二元组 `(epoch_gen, commit_seq)` 比较，先比恢复代次，再比代内提交号。从旧备份恢复后，较新代次的提交号可能更小。
+
 ### 3.1 总体拓扑与本机目录布局
 
 ```text
@@ -93,8 +95,9 @@ Codex ─ CLI/MCP (codex.key)   ── 机器 API ┘             ▼
     zhizhou.key            # 纸舟专用随机凭据（服务端直接映射 actor=zhizhou）
     codex.key              # Codex 专用随机凭据（服务端直接映射 actor=codex）
   data\
-    DragonMailbox.db       # SQLite 主库（显式初始化，正常启动禁止自动新建空库）
-    epoch_gen.json         # 库外单调递增恢复代次标记（恢复备份前必先切换）
+    generations\<gen>\DragonMailbox.db  # 每代独立主库与 WAL，显式初始化，缺库拒启
+    epoch_gen.json         # active / restoring 两态，记录 epoch_gen 和 activation_id
+    .dragonmailbox.lock    # 仅供诊断，目录独占由 Windows 命名管道保证
     briefings\
       briefing.<gen>.<seq>.json   # 不可变版本化离线摘要（保留最新 3 份）
     backups\                      # SQLite Online Backup 一致性备份
@@ -103,6 +106,8 @@ Codex ─ CLI/MCP (codex.key)   ── 机器 API ┘             ▼
 ```
 
 > **加载边界**：`mailbox-core` 仅由 DragonMailbox 服务端进程加载；CLI/MCP 仅共享协议定义与当前代 `briefings/` 摘要读取逻辑，不直接加载写库核心。
+
+初始化、恢复和服务运行共用按规范化数据目录派生的命名管道锁。服务关闭时先拒绝新写，排空写队列、在途备份和摘要发布，关库后才释放锁。离线读取仅接受与 `active` 标记同代且 `activation_id` 一致的有效摘要，返回前复核标记，绝不跨代回退。
 
 ---
 
@@ -121,12 +126,14 @@ Codex ─ CLI/MCP (codex.key)   ── 机器 API ┘             ▼
 
 | 表 | 职责与核心约束 |
 |---|---|
-| `tasks` | 任务号、标题、需求、验收条件与 `criteria_rev`、正式交付责任人 `assignee`、状态、正式交付指针、`review_rev`、更新时间 |
+| `tasks` | 任务号、标题、需求、验收条件与 `criteria_rev`、正式交付责任人 `assignee`、状态、正式交付指针、`review_rev`、`work_rev`、更新时间 |
 | `events` | 只追加不可变业务历史（进度、正式交付包、退回、验收、交接 `reassign`、复核 `reverify` 等）；验收强绑定 `criteria_rev` + `delivery_event_id` + `review_rev` |
 | `asks` | 提问、阻断异议、补证请求及待答复对象（`kind`、`raised_by`、`assigned_to`、`status`、裁决理由）；未决阻断异议阻止验收，除非小龙按 `ask_id` 逐项填写理由裁决；验收后失败复核亦按 `event_id` 形成待复核项置顶 |
 | `evidence_items` | v0 ≤32KB 不可变文本/diff/日志快照，记录 `origin_path`、`observed_at`、`observed_by`、`target_ref`、`verification_scope`、内容哈希、是否截断、关联验收项；按 `evidence_id` 隔离预览，绝不按任意本机路径读取；v1 扩展图片附件 |
 | `reminders` | 写给下次打开信箱的自己的信（作者、接收人、正文、可选关联任务号、显式状态 `open / snoozed / done`）；**不随关联任务关闭自动消失**，不因打开页面自动标已读 |
-| `operation_receipts` | 幂等回执技术表（`actor`、`op_id`、请求内容哈希、`epoch_gen`、原始操作结果），与业务变更**同事务提交** |
+| `operation_receipts` | 幂等回执技术表（`actor`、`op_id`、请求内容哈希、`epoch_gen`、`commit_seq`、原始操作结果），与业务变更**同事务提交**。系统的 `activate_epoch` 回执永久保留，作为库内激活锚点 |
+
+交接、开工和阻塞会递增 `work_rev`。开工、阻塞和交付须校验该值，防止责任人从纸舟转给 Codex 再转回纸舟时旧请求误生效。普通讨论不改变 `work_rev` 或 `review_rev`。
 
 #### `review_rev` 递增规则
 | 变化类型 | 是否递增 `review_rev` |
@@ -141,27 +148,29 @@ Codex ─ CLI/MCP (codex.key)   ── 机器 API ┘             ▼
 
 ### 3.4 统一写入协议（`mailbox-core/applyOperation`）
 
+操作编号采用 `OP-<epoch_gen>-<uuid>`。编号、请求和当前库的代次必须一致，否则拒写并返回 `409`。旧代编号仍可查询原回执，恢复后查不到时返回 `unknown_cross_epoch`，禁止重签或重放。
+
 ```text
 身份与通道校验（Web 表单安全边界 / 机器私钥映射角色）
   ↓
 输入长度与高可信敏感内容检查（私钥块/真实认证字段硬拒收，原文不落日志）
   ↓
-BEGIN IMMEDIATE（单串行写连接，事务内不做网络/外部命令/耗时文件 IO）
-  ↓
 校验当前恢复代次 epoch_gen（拒收旧代次表单或客户端写请求）
+  ↓
+BEGIN IMMEDIATE（单串行写连接，事务内不做网络/外部命令/耗时文件 IO）
   ↓
 查询 operation_receipts (actor + op_id)
   ├─ 同键同内容 → 返回原始持久化回执
   ├─ 同键不同内容 → 返回 409 Conflict
   └─ 新操作
         ↓
-  事务内重读校验任务状态 / criteria_rev / delivery_event_id / review_rev / 未决异议
+  事务内重读校验任务状态 / work_rev / criteria_rev / delivery_event_id / review_rev / 未决异议
         ↓
   更新业务状态 + 追加 events + 写入 operation_receipts
         ↓
       COMMIT
         ↓
-触发串行异步版本化摘要发布（限时等待返回；成功带最新 commit_seq，超时/失败返回业务成功并标 briefing_lagging=true）
+触发串行合并发布，文件名取自同一只读快照的 (epoch_gen, commit_seq)，在写队列外限时等待，超时或失败仍返回业务成功并标 briefing_lagging=true
 ```
 
 ---
@@ -205,7 +214,8 @@ BEGIN IMMEDIATE（单串行写连接，事务内不做网络/外部命令/耗时
 | 数据库无法打开 / 损坏 | 停止写入，保留原始文件；若进程可监听则返回只读故障页展示最近摘要 |
 | 摘要发布失败 / 磁盘慢 | 保留业务提交，响应标 `briefing_lagging=true`，后续及重启自动重建 |
 | 数据库文件意外丢失 | **严禁**自动新建空库冒充原信箱，显式报缺失故障 |
-| 恢复旧一致性备份 | 先递增库外 `epoch_gen`，再切换恢复后的库，自动拒收旧页面与旧代次写请求 |
+| 恢复旧一致性备份 | 核验 Online Backup 副本后写 `restoring` 预留下一代，在新目录恢复并写入 `activate_epoch`。关库重开核验通过后切至 `active` 并重建摘要，保留旧代现场，拒收旧代写请求 |
+| 恢复中断 | 启动或显式恢复时复用记录中的代次与 `activation_id`，隔离半截库，已有匹配锚点时直接完成切换。恢复源丢失或哈希不符时停写并保留现场 |
 
 ---
 
@@ -224,17 +234,17 @@ BEGIN IMMEDIATE（单串行写连接，事务内不做网络/外部命令/耗时
 
 ## 五、已拍板决策记录
 
-1. **文档存放路径（2026-12-27 已拍板）**：本项目后续所有 Markdown 文档统一保存到 `C:\Users\Lenovo\DragonMailbox\docs\`。
+1. **文档存放路径（2026-12-27 已拍板）**：本项目后续所有 Markdown 文档统一保存到 `docs/` 目录。
 2. **登录后冷启动策略（2026-12-27 已拍板）**：暂不拆分、不修改 Windows 登录自启项，跟随现有 `DragonHub` 的 20 秒（`PT20S`）启动策略；接受登录后短窗口内小龙稍后重试或由桌面快捷方式按需拉起。
 3. **首版推进方式（2026-12-27 已拍板）**：同意按第 1 步先开展「真实 Edge 最小通路验证原型」，待 Worker 方案确认后开工。
 
 ---
 
 ## 附录：原始讨论溯源
-- `high` 轮次（会话 `01a2b66a-b9b0-7941-9c58-076c4cb9c39a`）：
-  - `C:\Users\Lenovo\agy_MCP_server\logs\20261227-153257-1bcc.final.md`
-  - `C:\Users\Lenovo\agy_MCP_server\logs\20261227-153957-1746.final.md`
-  - `C:\Users\Lenovo\agy_MCP_server\logs\20261227-154202-1c82.final.md`
-- `max` 轮次（会话 `01a2b677-0554-7cc3-822e-84023ecff843`）：
-  - `C:\Users\Lenovo\agy_MCP_server\logs\20261227-154623-efdb.final.md`
-  - `C:\Users\Lenovo\agy_MCP_server\logs\20261227-155236-d7eb.final.md`
+- `high` 轮次（Codex 会话 `01a2b66a-b9b0-7941-9c58-076c4cb9c39a`）：
+  - `20261227-153257-1bcc.final.md`
+  - `20261227-153957-1746.final.md`
+  - `20261227-154202-1c82.final.md`
+- `max` 轮次（Codex 会话 `01a2b677-0554-7cc3-822e-84023ecff843`）：
+  - `20261227-154623-efdb.final.md`
+  - `20261227-155236-d7eb.final.md`

@@ -1,10 +1,18 @@
 # 本地运行数据
 /data/
 /step1-smoke/
+/generations/
+/briefings/
+/backups/
+*.db
+*.db-wal
+*.db-shm
 smoke-store*.json
 smoke-store*.json.*
 epoch_gen.json
 epoch_gen.json.*
+init_pending.json
+init_pending.json.*
 .dragonmailbox.lock*
 
 # 临时文件、日志和依赖

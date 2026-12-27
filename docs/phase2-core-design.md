@@ -3,10 +3,10 @@
 - **状态**：已与 Codex（`gpt-6.3-astra` / `max`）完成两轮互批并彻底收敛（零阻塞分歧），**待用户放行实施**
 - **日期**：2026-12-27
 - **讨论溯源**：Codex 会话 `01a2b6f7-0833-7412-bc3c-847fd67fdb6f`
-  - Round 1：`C:\Users\Lenovo\agy_MCP_server\logs\20261227-180612-86f5.final.md`
-  - Round 2：`C:\Users\Lenovo\agy_MCP_server\logs\20261227-181444-8d96.final.md`
+  - Round 1：`20261227-180612-86f5.final.md`
+  - Round 2：`20261227-181444-8d96.final.md`
 - **基线环境（已实测）**：Windows 11，Node.js `v24.16.0`（零外部 npm 依赖），原生 `node:sqlite`（`DatabaseSync` + `backup()`，内置 SQLite `3.53.0`，无实验警告）。
-- **延续约定**：后续所有 Markdown 写入 `C:\Users\Lenovo\DragonMailbox\docs\`；暂不改动 Windows 自启（跟随 `DragonHub` 现有 20 秒延迟）；严守六表与零过度抽象原则。
+- **延续约定**：后续所有 Markdown 写入 `docs/` 目录；暂不改动 Windows 自启（跟随 `DragonHub` 现有 20 秒延迟）；严守六表与零过度抽象原则。
 
 ---
 

@@ -1,0 +1,7 @@
+* text=auto eol=lf
+# Keep Windows launchers byte-for-byte in clones and downloaded archives.
+*.cmd -text diff whitespace=cr-at-eol
+*.ps1 text eol=crlf
+*.exe binary
+*.png binary
+*.ico binary

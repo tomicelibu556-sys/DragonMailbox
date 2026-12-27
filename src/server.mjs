@@ -8,7 +8,7 @@ import { createSmokeStore } from './smoke-store.mjs';
 import { createRequestHandler, sendError } from './web/routes.mjs';
 import {
   SECURITY_HEADERS, applySecurityHeaders, createCsrf, hasValidHost,
-  isAllowedNavigation, isLoopbackHost,
+  inspectNavigation, isLoopbackHost,
 } from './web/security.mjs';
 
 // Node can reject malformed HTTP before it creates a ServerResponse.
@@ -38,6 +38,8 @@ export function createSmokeServer(options = {}) {
     host = '127.0.0.1', port = 4410, epochGen: override, simulateDelayMs = 0,
     maxBodyBytes = 65_536, shutdownGraceMs = 1500,
     dataDir = getDefaultDataDir(),
+    logRejectedNav = process.env.DRAGONMAILBOX_LOG_REJECTED_NAV === '1',
+    onRejectedNav,
   } = options;
   let active;
   let lifecycle = Promise.resolve();
@@ -68,13 +70,43 @@ export function createSmokeServer(options = {}) {
     const requests = new Set();
     let handle;
     let authority = '';
+    function classifyRoute(pathname) {
+      if (pathname === '/' || pathname === '/health') return pathname;
+      if (pathname.startsWith('/compose/')) return '/compose/*';
+      if (pathname.startsWith('/operations/')) return '/operations/*';
+      if (pathname.startsWith('/receipts/')) return '/receipts/*';
+      return '<unknown>';
+    }
+
+    function recordRejectedNav(method, pathname, hostOk, reason, meta) {
+      const safeMethod = ['GET', 'POST', 'HEAD', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'].includes(method)
+        ? method : '<other>';
+      const entry = { method: safeMethod, route: classifyRoute(pathname), host_ok: hostOk, reason, ...meta };
+      if (typeof onRejectedNav === 'function') onRejectedNav(entry);
+      if (logRejectedNav) {
+        console.warn(`[DragonMailbox][nav-rejected] ${JSON.stringify(entry)}`);
+      }
+    }
+
     // Let the application reject a missing Host with the same 403 as a wrong Host.
     const server = createServer({ requireHostHeader: false });
     function dispatch(req, res) {
       applySecurityHeaders(res);
+      const rawUrl = req.url || '';
+      const pathname = rawUrl.split('?', 1)[0];
       const expectedHost = authority || new URL(`http://${host}:${req.socket.localPort}`).host;
-      if (!hasValidHost(req, expectedHost)) return sendError(res, 403);
-      if (req.method === 'GET' && !isAllowedNavigation(req)) return sendError(res, 403);
+      const hostOk = hasValidHost(req, expectedHost);
+      if (!hostOk) {
+        recordRejectedNav(req.method, pathname, false, 'invalid_host', inspectNavigation(req, rawUrl).meta);
+        return sendError(res, 403);
+      }
+      if (req.method === 'GET') {
+        const nav = inspectNavigation(req, rawUrl);
+        if (!nav.allowed) {
+          recordRejectedNav(req.method, pathname, true, nav.reason, nav.meta);
+          return sendError(res, 403);
+        }
+      }
       if (req.headers.expect && req.headers.expect.toLowerCase() !== '100-continue') {
         return sendError(res, 417);
       }

@@ -60,6 +60,12 @@ async function request({ port }, path, expected = 200, { form, headers = {} } = 
       'content-type': 'application/x-www-form-urlencoded',
       'content-length': Buffer.byteLength(body),
     });
+  } else if (path.split('?', 1)[0] !== '/health') {
+    Object.assign(outgoing, {
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-mode': 'navigate',
+      'sec-fetch-dest': 'document',
+    });
   }
   for (const [key, value] of Object.entries(headers)) {
     if (value === undefined) delete outgoing[key];
@@ -256,7 +262,9 @@ test('跨站、错误请求头、超长请求和不一致的操作号均拒绝�
   const form = await compose(app);
   const badHost = `localhost:${app.port}`;
   await request(app, '/', 403, { headers: { host: badHost } });
-  await request(app, '/', 403, { headers: { 'sec-fetch-site': 'cross-site' } });
+  await request(app, '/', 403, {
+    headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'image' },
+  });
   for (const headers of [
     { host: badHost },
     { origin: undefined },
@@ -440,15 +448,103 @@ test('同一数据目录不允许第二个实例并发写入，且禁止恢复�
 });
 
 test('GET Fetch Metadata 严控、缺 CSRF 禁回填、100-continue 先检后放、保留正文缩进', async t => {
-  const app = await fixture(t);
+  const rejected = [];
+  const app = await fixture(t, { onRejectedNav: entry => rejected.push(entry) });
+
+  // 地址栏、书签、同源、以及从 ChatGPT/外站直达精确 GET / 的顶层文档导航均放行。
   await request(app, '/', 200, { headers: { 'sec-fetch-site': 'same-origin' } });
   await request(app, '/', 200, {
     headers: { 'sec-fetch-site': 'none', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' },
   });
-  await request(app, '/', 403, { headers: { 'sec-fetch-site': 'same-site' } });
+  await request(app, '/', 200, {
+    headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' },
+  });
+  await request(app, '/', 200, {
+    headers: { 'sec-fetch-site': 'same-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' },
+  });
+  // 无 Fetch Metadata 仅允许 /health。
+  await request(app, '/health', 200);
+  await request(app, '/', 403, {
+    headers: { 'sec-fetch-site': undefined, 'sec-fetch-mode': undefined, 'sec-fetch-dest': undefined },
+  });
+  // 跨站访问非首页、跨站子资源、残缺/矛盾头及重复头均拒绝 403。
+  await request(app, '/compose/new?kind=task', 403, {
+    headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' },
+  });
+  await request(app, '/health', 403, {
+    headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' },
+  });
+  await request(app, '/', 403, {
+    headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'iframe' },
+  });
   await request(app, '/', 403, {
     headers: { 'sec-fetch-site': 'none', 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'image' },
   });
+  await request(app, '/', 403, {
+    headers: { 'sec-fetch-site': 'none', 'sec-fetch-mode': undefined, 'sec-fetch-dest': 'document' },
+  });
+  await request(app, '/', 403, {
+    headers: { 'sec-fetch-site': undefined, 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'image' },
+  });
+  // 重复 Sec-Fetch-Dest 头必须被拒收，且诊断不泄露查询串、Cookie 或 Referer。
+  const dupResp = await new Promise((resolve, reject) => {
+    const socket = net.connect(app.port, host);
+    let data = '';
+    socket.on('data', chunk => { data += chunk.toString('utf8'); });
+    socket.on('error', reject);
+    socket.on('end', () => resolve(data));
+    socket.write([
+      'GET /?secret_query=MUST_NOT_LOG HTTP/1.1',
+      `Host: ${host}:${app.port}`,
+      'Sec-Fetch-Site: none',
+      'Sec-Fetch-Mode: navigate',
+      'Sec-Fetch-Dest: document',
+      'Sec-Fetch-Dest: document',
+      'Cookie: session=SHOULD_NOT_LOG',
+      'Referer: https://evil.example/private',
+      'Connection: close',
+      '', '',
+    ].join('\r\n'));
+  });
+  assert.match(dupResp, /^HTTP\/1\.1 403\b/);
+  const lastDiag = rejected.at(-1);
+  assert.equal(lastDiag.reason, 'duplicate_fetch_metadata');
+  assert.equal(lastDiag.route, '/');
+  assert.ok(!JSON.stringify(lastDiag).includes('MUST_NOT_LOG'));
+  assert.ok(!JSON.stringify(lastDiag).includes('SHOULD_NOT_LOG'));
+  assert.ok(!JSON.stringify(lastDiag).includes('evil.example'));
+
+  // 审查回归：同源残缺/矛盾头被拒、跨站带查询串首页被拒、未知路径/自定义头不泄露原文。
+  await request(app, '/', 403, {
+    headers: { 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': undefined, 'sec-fetch-dest': undefined },
+  });
+  await request(app, '/', 403, {
+    headers: { 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'image' },
+  });
+  await request(app, '/', 403, {
+    headers: { 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'document' },
+  });
+  await request(app, '/?x=1', 403, {
+    headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' },
+  });
+  await request(app, '/password=SyntheticPathLeak99', 403, {
+    headers: { 'sec-fetch-site': 'evil-custom-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' },
+  });
+  const sanitizedDiag = rejected.at(-1);
+  assert.equal(sanitizedDiag.route, '<unknown>');
+  assert.equal(sanitizedDiag.site, '<other>');
+  assert.ok(!JSON.stringify(sanitizedDiag).includes('SyntheticPathLeak99'));
+  assert.ok(!JSON.stringify(sanitizedDiag).includes('evil-custom-site'));
+
+  const { isAllowedNavigation } = await import('../src/web/security.mjs');
+  assert.equal(isAllowedNavigation({
+    url: '/receipts/OP-20261227120000-abcdef12',
+    headersDistinct: {
+      'sec-fetch-site': ['cross-site'],
+      'sec-fetch-mode': ['navigate'],
+      'sec-fetch-dest': ['document'],
+    },
+  }), false);
 
   const form = await compose(app);
   const noToken = await submit(app, { ...form, csrf_token: '' }, 403);
