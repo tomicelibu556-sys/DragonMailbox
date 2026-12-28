@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -39,6 +40,24 @@ function encoded(payload) {
   return JSON.stringify({ ...payload, sha256 });
 }
 
+test('独立进程解析信箱路径和导入离线摘要时不加载 SQLite 或核心模块', () => {
+  const shared = new URL('../src/shared/', import.meta.url);
+  const program = `
+    import { registerHooks } from 'node:module';
+    registerHooks({
+      resolve(specifier, context, next) {
+        const result = next(specifier, context);
+        if (result.url === 'node:sqlite' || result.url.includes('/src/core/')) throw new Error(result.url);
+        return result;
+      },
+    });
+    const { resolveHomeLayout } = await import(${JSON.stringify(new URL('home.mjs', shared).href)});
+    resolveHomeLayout();
+    await import(${JSON.stringify(new URL('briefing.mjs', shared).href)});
+  `;
+  execFileSync(process.execPath, ['--input-type=module', '--eval', program], { windowsHide: true });
+});
+
 test('离线读取只选择当前激活代次，按数字排序并明示截至时间', async t => {
   const dataDir = await directory(t);
   const dir = getBriefingsDir(dataDir);
@@ -58,7 +77,7 @@ test('离线读取只选择当前激活代次，按数字排序并明示截至�
   await fs.writeFile(join(dir, 'briefing.2.12.json'), encoded({ ...payload, epoch_gen: 2, commit_seq: 12 }));
   assert.deepEqual(await readLatestBriefing(dataDir), {
     status: 'ok', briefing, filePath,
-    notice: '截至 2026-12-27T01:02:03.000Z，恢复代次 1，第 10 次提交。当前服务离线，此后变化未知。',
+    notice: '截至 2026-12-27T01:02:03.000Z，恢复代次 1，第 10 次提交，此后变化未知。',
   });
 });
 
@@ -127,6 +146,29 @@ const human = { actor: 'xiaolong', channel: 'web' };
 function reminder(title) {
   return { action: 'create_reminder', epoch_gen: 1, op_id: issueOpId(1), title, body: '明天确认' };
 }
+
+test('已验收摘要区分普通提问和未裁决的阻断项，裁决后移除阻断标记', async t => {
+  const dataDir = await directory(t);
+  using db = initGenerationDatabase({ ...identity, dbPath: getGenerationDbPath(dataDir, 1) });
+  const machine = { actor: 'codex', channel: 'machine' };
+  const apply = (ctx, action, fields) => applyInTransaction(db, ctx, {
+    op_id: issueOpId(1), epoch_gen: 1, action, ...fields,
+  }, identity).result;
+  const { task_id } = apply(human, 'create_task', {
+    title: '交付', assignee: 'codex', requirement: '提交报告', acceptance_criteria: '报告完整',
+  });
+  const { delivery_event_id, review_rev } = apply(machine, 'deliver', {
+    task_id, work_rev: 1, criteria_rev: 1, body: '已交付', evidence_ids: [],
+  });
+  apply(human, 'accept', { task_id, criteria_rev: 1, review_rev, delivery_event_id });
+  const completed = () => captureBriefing(db, identity).views.recent_completed[0];
+  apply(machine, 'ask_question', { task_id, assigned_to: 'xiaolong', body: '是否归档？' });
+  assert.equal(completed().has_open_blocking, false);
+  const { ask_id } = apply(machine, 'raise_objection', { task_id, body: '缺少附录' });
+  assert.equal(completed().has_open_blocking, true);
+  apply(human, 'adjudicate_ask', { ask_id, reason: '附录已核对' });
+  assert.equal(completed().has_open_blocking, false);
+});
 
 test('一轮只取一次真实数据库快照，等待超时不取消，连续提交合并到最新版本', async t => {
   const dataDir = await directory(t);
@@ -296,12 +338,14 @@ test('先等待再请求不会提前返回，中途发布较低版本时继续�
 test('publishNow 复用完好快照，原版本丢失时可重建，拒绝缺少视图的快照', async t => {
   const dataDir = await directory(t);
   let current = snapshot(5);
+  current.views.recent_completed = [{ task_id: 'old' }];
   const publisher = createBriefingPublisher({ dataDir, ...identity, capture: () => current });
   try {
     await publisher.publishNow();
     const filePath = getBriefingFilePath(dataDir, 1, 5);
     const original = await fs.readFile(filePath);
     current = { ...current, generated_at: '2026-12-27T01:02:04.000Z' };
+    current.views.recent_completed[0].has_open_blocking = true;
     await publisher.publishNow();
     assert.deepEqual(await fs.readFile(filePath), original);
     await fs.unlink(filePath);

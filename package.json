@@ -6,7 +6,12 @@
   "engines": {
     "node": ">=24.0.0"
   },
+  "bin": {
+    "dragonmailbox": "./bin/dragonmailbox.mjs",
+    "dragonmailbox-mcp": "./bin/dragonmailbox-mcp.mjs"
+  },
   "scripts": {
+    "start": "node ./bin/dragonmailbox.mjs serve",
     "smoke": "node ./bin/smoke-server.mjs",
     "test": "node --test"
   }

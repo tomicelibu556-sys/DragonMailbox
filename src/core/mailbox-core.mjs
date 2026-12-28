@@ -4,12 +4,15 @@ import { dirname, join } from 'node:path';
 import { readEpochMarker, validBriefings } from '../shared/briefing.mjs';
 import { MailboxError, normalizeOperation, validateContext } from '../shared/protocol.mjs';
 import {
-  acquireDirectoryLock, getEpochMarkerPath, getGenerationDbPath, initGenerationDatabase,
+  acquireDirectoryLock, classifySqliteError, getEpochMarkerPath, getGenerationDbPath, initGenerationDatabase,
   openExistingDatabase, readLatestEpochAnchor,
 } from './database.mjs';
 import { applyNormalizedInTransaction } from './operations.mjs';
 import { createBriefingPublisher, renameWithRetry, writeAtomic } from './publisher.mjs';
-import { captureBriefing, getEvidenceItem, getReceiptByOpId, getTaskDetail } from './queries.mjs';
+import {
+  captureBriefing, captureInbox, getEvidenceItem, getReceiptByOpId, getReminder, getTaskDetail, getWebTaskDetail,
+  listReceipts, listReminders, listTasks,
+} from './queries.mjs';
 import {
   createOnlineBackup, recoverPendingRestoreIfAny, restoreGenerationFromBackup, writeEpochMarkerAtomic,
 } from './recovery.mjs';
@@ -17,6 +20,13 @@ import {
 function notFound(error) {
   if (error.code !== 'ENOENT') throw error;
   return null;
+}
+
+function requireXiaolongWeb(ctx) {
+  const { actor, channel } = validateContext(ctx);
+  if (actor !== 'xiaolong' || channel !== 'web') {
+    throw new MailboxError(403, 'FORBIDDEN', '仅小龙可通过网页读取首页和任务详情。');
+  }
 }
 
 function initPendingPath(dataDir) {
@@ -54,7 +64,7 @@ async function assertDbNotBehindBriefings(dataDir, db, epochGen, activationId) {
 }
 
 export async function initDatabase({ dataDir, epochGen, activationId, crashHook }) {
-  const lock = await acquireDirectoryLock(dataDir);
+  const lock = await acquireDirectoryLock(dataDir, { create: true });
   try {
     if (await fs.lstat(getEpochMarkerPath(dataDir)).catch(notFound)) throw new Error('epoch_gen.json already exists');
     const pending = await readInitPending(dataDir);
@@ -91,38 +101,31 @@ export async function initDatabase({ dataDir, epochGen, activationId, crashHook 
     const dbPath = getGenerationDbPath(dataDir, resolvedEpochGen);
     const genDir = dirname(dbPath);
     let db;
-    let commitSeq;
     const existingDir = await fs.lstat(genDir).catch(notFound);
     if (existingDir) {
       if (!pending || !existingDir.isDirectory()) throw new Error('Database generation already exists');
-      let reusable = false;
       try {
-        const probe = openExistingDatabase({
+        db = openExistingDatabase({
           dbPath, expectedEpochGen: resolvedEpochGen, expectedActivationId: resolvedActivationId,
         });
-        const anchor = readLatestEpochAnchor(probe);
-        if (anchor?.source !== 'init') {
-          probe.close();
-          throw new Error('Unexpected non-init generation anchor');
-        }
-        db = probe;
-        commitSeq = db.prepare('SELECT max(commit_seq) AS commit_seq FROM operation_receipts').get().commit_seq;
-        reusable = true;
-      } catch (probeError) {
-        if (probeError.message === 'Unexpected non-init generation anchor') throw probeError;
-        // Quarantine an incomplete database left behind by an interrupted initialization.
+      } catch (error) {
+        if (!['ERR_DB_MISSING', 'ERR_DB_CORRUPT', 'ERR_DB_SCHEMA', 'ERR_DB_ANCHOR'].includes(error.code)) throw error;
+        // Only a proven missing or invalid generation can be replaced. I/O failures must propagate.
         await renameWithRetry(genDir, genDir + '.failed.' + randomUUID());
       }
-      if (!reusable) {
-        db = initGenerationDatabase({ dbPath, epochGen: resolvedEpochGen, activationId: resolvedActivationId });
-        commitSeq = db.prepare('SELECT max(commit_seq) AS commit_seq FROM operation_receipts').get().commit_seq;
-      }
-    } else {
-      db = initGenerationDatabase({ dbPath, epochGen: resolvedEpochGen, activationId: resolvedActivationId });
-      commitSeq = db.prepare('SELECT max(commit_seq) AS commit_seq FROM operation_receipts').get().commit_seq;
     }
 
+    db ??= initGenerationDatabase({ dbPath, epochGen: resolvedEpochGen, activationId: resolvedActivationId });
     try {
+      let commitSeq;
+      try {
+        if (existingDir && readLatestEpochAnchor(db)?.source !== 'init') {
+          throw Object.assign(new Error('Unexpected non-init generation anchor'), { code: 'ERR_DB_ANCHOR' });
+        }
+        commitSeq = db.prepare('SELECT max(commit_seq) AS commit_seq FROM operation_receipts').get().commit_seq;
+      } catch (error) {
+        throw classifySqliteError(error);
+      }
       await crashHook?.('after_init_db');
       await writeEpochMarkerAtomic(dataDir, {
         state: 'active', epoch_gen: resolvedEpochGen, activation_id: resolvedActivationId,
@@ -160,22 +163,81 @@ export async function restoreDatabase({ dataDir, backupId }) {
   }
 }
 
-export async function openMailbox({ dataDir, publishWaitMs = 200, keepBriefings = 3 }) {
+export async function backupOffline({ dataDir }) {
   const lock = await acquireDirectoryLock(dataDir);
-  let db, publisher, closing;
+  try {
+    const { state, epoch_gen: epochGen, activation_id: activationId } = await readEpochMarker(dataDir);
+    if (state === 'restoring') {
+      throw Object.assign(new Error('数据库正在恢复，无法离线备份。'), { code: 'ERR_RESTORE_IN_PROGRESS' });
+    }
+    const dbPath = getGenerationDbPath(dataDir, epochGen);
+    using db = openExistingDatabase({
+      dbPath, expectedEpochGen: epochGen, expectedActivationId: activationId, readOnly: true,
+    });
+    await assertDbNotBehindBriefings(dataDir, db, epochGen, activationId);
+    return await createOnlineBackup(db, { dataDir, epochGen, activationId, dbPath });
+  } finally {
+    await lock.release();
+  }
+}
+
+export function openMailbox(options) {
+  return openWithLock(options, false);
+}
+
+export function openMailboxForServer(options) {
+  return openWithLock(options, true);
+}
+
+const faultMessages = Object.freeze({
+  ERR_EPOCH_MARKER: '恢复代次标记缺失或无效。',
+  ERR_RESTORE_FAILED: '数据库恢复未完成。',
+  ERR_DB_MISSING: '当前代次的数据库文件缺失。',
+  ERR_DB_CORRUPT: '当前数据库格式无效或未通过完整性检查。',
+  ERR_DB_SCHEMA: '当前数据库结构不符合要求。',
+  ERR_DB_ANCHOR: '数据库激活记录缺失或与当前代次不符。',
+  ERR_DB_BEHIND_BRIEFING: '当前数据库的提交记录落后于历史摘要。',
+});
+
+async function startupFault(error, marker, dataDir) {
+  const code = error?.code;
+  if (Object.hasOwn(faultMessages, code)) return code;
+  // Only interpret file and decoding failures while reading the marker or resuming recovery.
+  if (marker?.state === 'active') return null;
+  if (code === 'ENOENT') {
+    const directory = await fs.lstat(dataDir).catch(notFound);
+    if (!directory) {
+      throw Object.assign(new Error('Data directory missing', { cause: error }), { code: 'DATA_DIR_MISSING' });
+    }
+    if (!directory.isDirectory()) {
+      throw Object.assign(new Error('Data path is not a directory', { cause: error }), { code: 'DATA_DIR_INVALID' });
+    }
+  }
+  if (error instanceof SyntaxError || ['ENOENT', 'ENOTDIR', 'EISDIR', 'ERR_ENCODING_INVALID_ENCODED_DATA'].includes(code)) {
+    return marker ? 'ERR_RESTORE_FAILED' : 'ERR_EPOCH_MARKER';
+  }
+  if (marker && ['ENOSPC', 'EIO', 'EBUSY', 'EEXIST', 'EROFS'].includes(code)) {
+    return 'ERR_RESTORE_FAILED';
+  }
+  return null;
+}
+
+async function openWithLock({ dataDir, publishWaitMs = 200, keepBriefings = 3 }, forServer) {
+  if (!Number.isFinite(publishWaitMs) || publishWaitMs < 0 || publishWaitMs > 2 ** 31 - 1) {
+    throw new RangeError('Invalid publishWaitMs');
+  }
+  if (!Number.isSafeInteger(keepBriefings) || keepBriefings < 1) throw new RangeError('Invalid keepBriefings');
+  const lock = await acquireDirectoryLock(dataDir);
+  let marker, db, publisher, closing;
   let writes = Promise.resolve();
   let backups = Promise.resolve();
 
-  async function shutdown() {
+  async function closeResources() {
     try {
       await Promise.all([writes, backups]);
       await publisher?.close();
     } finally {
-      try {
-        db?.close();
-      } finally {
-        await lock.release();
-      }
+      db?.close();
     }
   }
 
@@ -184,13 +246,14 @@ export async function openMailbox({ dataDir, publishWaitMs = 200, keepBriefings 
   }
 
   try {
-    if (!Number.isFinite(publishWaitMs) || publishWaitMs < 0 || publishWaitMs > 2 ** 31 - 1) {
-      throw new RangeError('Invalid publishWaitMs');
+    marker = await readEpochMarker(dataDir);
+    if (marker.state === 'restoring') {
+      await recoverPendingRestoreIfAny({ dataDir });
+      marker = await readEpochMarker(dataDir);
     }
-    await recoverPendingRestoreIfAny({ dataDir });
-    const { state, epoch_gen: epochGen, activation_id: activationId } = await readEpochMarker(dataDir);
-    if (state !== 'active') throw new Error('Database is not active');
-    await fs.unlink(initPendingPath(dataDir)).catch(() => {});
+    if (marker.state !== 'active') throw Object.assign(new Error('Database is not active'), { code: 'ERR_EPOCH_MARKER' });
+    const { epoch_gen: epochGen, activation_id: activationId } = marker;
+    await fs.unlink(initPendingPath(dataDir)).catch(notFound);
     const dbPath = getGenerationDbPath(dataDir, epochGen);
     const options = { dataDir, epochGen, activationId, dbPath };
     db = openExistingDatabase({
@@ -202,11 +265,14 @@ export async function openMailbox({ dataDir, publishWaitMs = 200, keepBriefings 
     try {
       await publisher.publishNow();
     } catch (error) {
-      if (error?.code === 'ERR_DB_BEHIND_BRIEFING') throw error;
-      // Do not close a healthy database when startup briefing publishing hits a disk I/O error.
+      // Briefing I/O failures can lag behind a healthy database.
+      if (!['ENOSPC', 'EDQUOT', 'EIO', 'EBUSY', 'EROFS', 'ENOENT', 'ENOTDIR', 'EISDIR'].includes(error?.code)) {
+        throw error;
+      }
     }
 
     return Object.freeze({
+      mode: 'active', epochGen, activationId,
       async applyOperation(ctx, op) {
         ensureOpen();
         // Validate and freeze caller inputs synchronously before queueing so later
@@ -229,10 +295,26 @@ export async function openMailbox({ dataDir, publishWaitMs = 200, keepBriefings 
         ensureOpen();
         return getReceiptByOpId(db, ctx, opId, epochGen);
       },
-      getTask(ctx, taskId) {
+      listReceipts(ctx, opts) {
         ensureOpen();
-        validateContext(ctx);
-        return getTaskDetail(db, taskId);
+        return listReceipts(db, ctx, opts);
+      },
+      getTask(ctx, taskId, opts) {
+        ensureOpen();
+        const { channel } = validateContext(ctx);
+        return getTaskDetail(db, taskId, opts, channel === 'machine' ? 1536 * 1024 : Infinity);
+      },
+      listTasks(ctx, opts) {
+        ensureOpen();
+        return listTasks(db, ctx, opts, options);
+      },
+      listReminders(ctx, opts) {
+        ensureOpen();
+        return listReminders(db, ctx, opts, options);
+      },
+      getReminder(ctx, reminderId) {
+        ensureOpen();
+        return getReminder(db, ctx, reminderId);
       },
       getEvidence(ctx, evidenceId) {
         ensureOpen();
@@ -244,6 +326,16 @@ export async function openMailbox({ dataDir, publishWaitMs = 200, keepBriefings 
         validateContext(ctx);
         return capture();
       },
+      getInbox(ctx, opts) {
+        ensureOpen();
+        requireXiaolongWeb(ctx);
+        return captureInbox(db, opts);
+      },
+      getWebTaskDetail(ctx, taskId, opts) {
+        ensureOpen();
+        requireXiaolongWeb(ctx);
+        return getWebTaskDetail(db, taskId, opts);
+      },
       async backup() {
         ensureOpen();
         const pending = backups.then(() => createOnlineBackup(db, options));
@@ -251,11 +343,22 @@ export async function openMailbox({ dataDir, publishWaitMs = 200, keepBriefings 
         return pending;
       },
       close() {
-        return closing ??= shutdown();
+        return closing ??= closeResources().finally(lock.release);
       },
     });
-  } catch (error) {
-    await shutdown();
-    throw error;
+  } catch (cause) {
+    try {
+      await closeResources();
+      const error = classifySqliteError(cause);
+      const faultCode = forServer && await startupFault(error, marker, dataDir);
+      if (!faultCode) throw error;
+      return Object.freeze({
+        mode: 'degraded', dataDir, epochGen: null, activationId: null,
+        faultCode, faultMessage: faultMessages[faultCode], close: lock.release,
+      });
+    } catch (failure) {
+      await lock.release();
+      throw failure;
+    }
   }
 }

@@ -1,5 +1,10 @@
 # 本地运行数据
 /data/
+/private/
+/runtime/
+*.key
+instance.json
+instance.json.*
 /step1-smoke/
 /generations/
 /briefings/

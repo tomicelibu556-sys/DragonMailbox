@@ -54,8 +54,12 @@ function revision(value, field) {
   return value;
 }
 
+export function isEntityId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+}
+
 function id(value, field) {
-  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(value)) invalid(field);
+  if (!isEntityId(value)) invalid(field);
   return value;
 }
 
@@ -168,6 +172,15 @@ const fieldsByAction = {
   reopen_reminder: reminder,
 };
 export const ACTIONS = Object.freeze(Object.keys(fieldsByAction));
+export const WEB_ACTIONS = Object.freeze([
+  'create_task', 'reassign', 'change_criteria', 'comment', 'ask_question', 'request_evidence',
+  'answer_ask', 'withdraw_ask', 'accept', 'mark_unverifiable', 'return', 'adjudicate_ask',
+  'create_reminder', 'snooze_reminder', 'complete_reminder', 'reopen_reminder',
+]);
+export const MACHINE_ACTIONS = Object.freeze([
+  'comment', 'report_progress', 'ask_question', 'request_evidence', 'answer_ask', 'withdraw_ask',
+  'start_work', 'block_work', 'add_evidence', 'raise_objection', 'deliver', 'reverify',
+]);
 
 function normalizeField(rule, value, key) {
   if (typeof rule === 'function') return rule(value, key);

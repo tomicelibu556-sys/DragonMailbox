@@ -3,8 +3,9 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
+import { Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -99,12 +100,15 @@ test('neither open mode creates a missing database or populates an empty file', 
   const dataDir = tempDir(t);
   const missing = join(dataDir, 'missing.db');
   const empty = join(dataDir, 'empty.db');
+  const corrupt = join(dataDir, 'corrupt.db');
   writeFileSync(empty, '');
+  writeFileSync(corrupt, 'not a SQLite database');
   for (const readOnly of [false, true]) {
     const open = dbPath => openExistingDatabase({ dbPath, expectedEpochGen: 1, readOnly });
-    assert.throws(() => open(missing), { code: 'ENOENT' });
-    assert.throws(() => open(empty), /empty/i);
-    assert.throws(() => open(dataDir), /regular file/i);
+    assert.throws(() => open(missing), err => err.code === 'ERR_DB_MISSING' && err.cause?.code === 'ENOENT');
+    assert.throws(() => open(corrupt), err => err.code === 'ERR_DB_CORRUPT' && err.cause?.code === 'ERR_SQLITE_ERROR');
+    assert.throws(() => open(empty), { code: 'ERR_DB_CORRUPT', message: /empty/i });
+    assert.throws(() => open(dataDir), { code: 'ERR_DB_CORRUPT', message: /regular file/i });
     assert.equal(existsSync(missing), false);
     assert.equal(statSync(empty).size, 0);
   }
@@ -114,14 +118,25 @@ test('neither open mode creates a missing database or populates an empty file', 
   assert.equal(statSync(empty).size, 0);
 });
 
-for (const [problem, sql, reason] of [
+for (const [problem, sql, reason, code = 'ERR_DB_SCHEMA'] of [
   ['wrong application', 'PRAGMA application_id = 0', /application_id/],
   ['future version', 'PRAGMA user_version = 2', /user_version/],
   ['missing table', 'DROP TABLE reminders', /reminders/],
   ['non-STRICT table', 'DROP TABLE reminders; CREATE TABLE reminders (id TEXT)', /reminders/],
+  ['missing task column', 'ALTER TABLE tasks DROP COLUMN updated_at', /tasks/],
   ['unexpected table', 'CREATE TABLE extra (id TEXT) STRICT', /extra/],
-  ['missing anchor', 'DELETE FROM operation_receipts', /activate_epoch/],
-  ['inconsistent anchor', 'UPDATE operation_receipts SET epoch_gen = 2', /Inconsistent activate_epoch/],
+  ['missing trigger', 'DROP TRIGGER events_no_delete', /events_no_delete/],
+  ['ineffective trigger', `
+    DROP TRIGGER evidence_items_no_update;
+    CREATE TRIGGER evidence_items_no_update BEFORE UPDATE ON evidence_items BEGIN SELECT 1; END;
+  `, /evidence_items_no_update/],
+  ['missing foreign key', `
+    DROP TABLE reminders;
+    CREATE TABLE reminders (reminder_id TEXT PRIMARY KEY, task_id TEXT) STRICT;
+  `, /reminders/],
+  ['missing anchor', 'DELETE FROM operation_receipts', /activate_epoch/, 'ERR_DB_ANCHOR'],
+  ['inconsistent anchor', 'UPDATE operation_receipts SET epoch_gen = 2', /Inconsistent activate_epoch/, 'ERR_DB_ANCHOR'],
+  ['invalid activation', `UPDATE operation_receipts SET result_json = '{"epoch_gen":1}'`, /activation_id/, 'ERR_DB_ANCHOR'],
   ['orphaned foreign key', `
     PRAGMA foreign_keys = OFF;
     INSERT INTO reminders VALUES ('r', 'xiaolong', 'xiaolong', 'missing', '', '', 'open', NULL, 1, '', '');
@@ -135,10 +150,29 @@ for (const [problem, sql, reason] of [
     }
     for (const readOnly of [false, true]) {
       assert.throws(() => openExistingDatabase({ ...expected(options), readOnly }).close(),
-        reason, `readOnly=${readOnly}`);
+        { code, message: reason }, `readOnly=${readOnly}`);
     }
   });
 }
+
+test('open distinguishes extended SQLite corruption, I/O, permission and programming errors', t => {
+  const options = generation(t);
+  initGenerationDatabase(options).close();
+  for (const [codes, mapped] of [
+    [[1, 21, 5, undefined], null],
+    [[8, 3, 23, 8 | (4 << 8)], 'ERR_DB_PERMISSION'],
+    [[11, 26, 24, 11 | (1 << 8)], 'ERR_DB_CORRUPT'],
+    [[10, 14, 10 | (1 << 8), 14 | (2 << 8)], 'ERR_DB_IO'],
+  ]) {
+    for (const errcode of codes) {
+      const cause = Object.assign(new Error('SQLite'), { code: 'ERR_SQLITE_ERROR', errcode });
+      const prepare = t.mock.method(DatabaseSync.prototype, 'prepare', () => { throw cause; });
+      assert.throws(() => openExistingDatabase(expected(options)).close(),
+        error => mapped ? error.code === mapped && error.cause === cause : error === cause);
+      prepare.mock.restore();
+    }
+  }
+});
 
 test('quick_check rejects a corrupt freelist in both open modes', (t) => {
   const options = generation(t);
@@ -148,7 +182,8 @@ test('quick_check rejects a corrupt freelist in both open modes', (t) => {
   bytes.writeUInt32BE(bytes.readUInt32BE(36) + 1, 36);
   writeFileSync(options.dbPath, bytes);
   for (const readOnly of [false, true]) {
-    assert.throws(() => openExistingDatabase({ ...expected(options), readOnly }).close(), /quick_check/);
+    assert.throws(() => openExistingDatabase({ ...expected(options), readOnly }).close(),
+      { code: 'ERR_DB_CORRUPT', message: /quick_check/ });
   }
 });
 
@@ -258,8 +293,47 @@ test('the 32768-byte evidence limit counts UTF-8 bytes', (t) => {
   assert.throws(() => insertEvidence(db, 'too-long', content + 'c'), /CHECK/);
 });
 
+test('directory locks require an existing directory unless creation is explicit', async t => {
+  const root = tempDir(t);
+  const dir = join(root, 'missing', 'data');
+  await assert.rejects(acquireDirectoryLock(dir).then(lock => lock.release()), { code: 'DATA_DIR_MISSING' });
+  assert.equal(existsSync(join(root, 'missing')), false);
+  const file = join(root, 'file');
+  writeFileSync(file, '');
+  await assert.rejects(acquireDirectoryLock(file), { code: 'DATA_DIR_INVALID' });
+  const lock = await acquireDirectoryLock(dir, { create: true });
+  await lock.release();
+  assert.ok(statSync(dir).isDirectory());
+});
+
+test('a directory removed or replaced while the pipe binds is rejected before diagnostic writes', async t => {
+  const root = tempDir(t);
+  const dir = join(root, 'data');
+  mkdirSync(dir);
+  const listen = Server.prototype.listen;
+  for (const code of ['DATA_DIR_MISSING', 'DATA_DIR_INVALID']) {
+    const probe = t.mock.method(Server.prototype, 'listen', function (...args) {
+      this.prependOnceListener('listening', () => {
+        renameSync(dir, join(root, code));
+        if (code === 'DATA_DIR_INVALID') {
+          mkdirSync(dir);
+          writeFileSync(join(dir, '.dragonmailbox.lock'), 'other');
+        }
+      });
+      return listen.apply(this, args);
+    });
+    await assert.rejects(acquireDirectoryLock(dir).then(lock => lock.release()), { code });
+    probe.mock.restore();
+    if (code === 'DATA_DIR_MISSING') mkdirSync(dir);
+    else assert.equal(readFileSync(join(dir, '.dragonmailbox.lock'), 'utf8'), 'other');
+    const next = await acquireDirectoryLock(dir);
+    await next.release();
+  }
+});
+
 test('case and trailing separators resolve to a single exclusive directory lock', async (t) => {
   const dir = join(tempDir(t), 'MixedCase');
+  mkdirSync(dir);
   const alias = (process.platform === 'win32' ? dir.toUpperCase() : dir) + sep;
   const attempts = await Promise.allSettled([acquireDirectoryLock(dir), acquireDirectoryLock(alias)]);
   const winners = attempts.filter(attempt => attempt.status === 'fulfilled');

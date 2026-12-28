@@ -14,6 +14,10 @@ export async function writeEpochMarkerAtomic(dataDir, marker) {
   await writeAtomic(getEpochMarkerPath(dataDir), JSON.stringify(validateEpochMarker(marker)));
 }
 
+function restoreError(message) {
+  return Object.assign(new Error(message), { code: 'ERR_RESTORE_FAILED' });
+}
+
 function backupPaths(dataDir, backupId) {
   if (typeof backupId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(backupId)) {
     throw new Error('Invalid backup_id');
@@ -31,7 +35,9 @@ async function fileDigest(filePath) {
 function inspectDatabase(db) {
   // openExistingDatabase has already checked foreign keys and the expected activation.
   const { integrity_check } = db.prepare('PRAGMA integrity_check').get();
-  if (integrity_check !== 'ok') throw new Error('integrity_check failed: ' + integrity_check);
+  if (integrity_check !== 'ok') {
+    throw Object.assign(new Error('integrity_check failed: ' + integrity_check), { code: 'ERR_DB_CORRUPT' });
+  }
   const anchor = readLatestEpochAnchor(db);
   const { commit_seq } = db.prepare('SELECT max(commit_seq) AS commit_seq FROM operation_receipts').get();
   return { anchor, commit_seq, integrity_check };
@@ -89,7 +95,7 @@ async function readManifest(manifestPath, backupId) {
       || !Number.isSafeInteger(manifest.commit_seq) || manifest.commit_seq < 1
       || typeof manifest.activation_id !== 'string' || !manifest.activation_id.trim()
       || typeof manifest.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(manifest.sha256)) {
-    throw new Error('Invalid backup manifest');
+    throw restoreError('Invalid backup manifest');
   }
   return manifest;
 }
@@ -114,10 +120,10 @@ export async function listBackups(dataDir) {
 }
 
 export async function verifyBackupFile(backupPath, manifest) {
-  if (!(await fs.lstat(backupPath)).isFile()) throw new Error('Backup is not a regular file');
-  if (await fileDigest(backupPath) !== manifest.sha256) throw new Error('Backup SHA-256 mismatch');
+  if (!(await fs.lstat(backupPath)).isFile()) throw restoreError('Backup is not a regular file');
+  if (await fileDigest(backupPath) !== manifest.sha256) throw restoreError('Backup SHA-256 mismatch');
   const inspected = inspectBackup(backupPath, manifest.epoch_gen, manifest.activation_id);
-  if (inspected.commit_seq !== manifest.commit_seq) throw new Error('Backup commit_seq mismatch');
+  if (inspected.commit_seq !== manifest.commit_seq) throw restoreError('Backup commit_seq mismatch');
   return inspected;
 }
 
@@ -136,7 +142,7 @@ async function copyGeneration(backupPath, dbPath, expectedHash, crashHook) {
   } finally {
     await file.close();
   }
-  if (hash.digest('hex') !== expectedHash) throw new Error('Backup SHA-256 changed during restore');
+  if (hash.digest('hex') !== expectedHash) throw restoreError('Backup SHA-256 changed during restore');
 }
 
 async function statIfPresent(path) {
@@ -151,14 +157,17 @@ async function statIfPresent(path) {
 async function hasCommittedGeneration(dbPath, epochGen, backupPath, manifest) {
   const file = await statIfPresent(dbPath);
   if (!file) return false;
-  if (!file.isFile()) throw new Error('Unexpected generation database path');
+  if (!file.isFile()) throw restoreError('Unexpected generation database path');
   if (!file.size) return false;
   try {
     // A committed anchor may still live only in this generation's WAL.
     using db = openExistingDatabase({ dbPath, expectedEpochGen: epochGen, readOnly: true });
     return true;
   } catch (error) {
-    if (error.code === 'ERR_SQLITE_ERROR' && file.size < (await fs.stat(backupPath)).size) return false;
+    const sqliteError = error.code === 'ERR_SQLITE_ERROR'
+      || ((error.code === 'ERR_DB_CORRUPT' || error.code === 'ERR_DB_IO') && error.cause?.code === 'ERR_SQLITE_ERROR');
+    if (sqliteError && file.size < (await fs.stat(backupPath)).size) return false;
+    if (error.code === 'ERR_DB_IO') throw error;
     // The copy finished, but activation might not have committed. Only the
     // original backup's anchor permits rebuilding an otherwise complete file.
     using copy = openExistingDatabase({
@@ -187,16 +196,16 @@ async function activateCopy(dbPath, manifest, epochGen, activationId, crashHook)
 export async function restoreGenerationFromBackup({ dataDir, backupId, resume = false, crashHook }) {
   const marker = await readEpochMarker(dataDir);
   const pending = marker.state === 'restoring';
-  if (resume && !pending) throw new Error('No pending restore');
+  if (resume && !pending) throw restoreError('No pending restore');
   if (pending) {
-    if (backupId !== undefined && marker.backup_id !== backupId) throw new Error('Pending restore backup_id mismatch');
+    if (backupId !== undefined && marker.backup_id !== backupId) throw restoreError('Pending restore backup_id mismatch');
     backupId = marker.backup_id;
   }
   const { backupPath, manifestPath } = backupPaths(dataDir, backupId);
   const manifest = await readManifest(manifestPath, backupId);
-  if (pending && marker.backup_sha256 !== manifest.sha256) throw new Error('Pending restore SHA-256 mismatch');
+  if (pending && marker.backup_sha256 !== manifest.sha256) throw restoreError('Pending restore SHA-256 mismatch');
   const previousGen = pending ? marker.previous_gen : marker.epoch_gen;
-  if (manifest.epoch_gen > previousGen) throw new Error('Cannot restore from a future epoch');
+  if (manifest.epoch_gen > previousGen) throw restoreError('Cannot restore from a future epoch');
   await verifyBackupFile(backupPath, manifest);
 
   const epochGen = previousGen + 1;
@@ -204,7 +213,7 @@ export async function restoreGenerationFromBackup({ dataDir, backupId, resume = 
   const dbPath = getGenerationDbPath(dataDir, epochGen);
   const dir = dirname(dbPath);
   const existing = await statIfPresent(dir);
-  if (existing && (!pending || !existing.isDirectory())) throw new Error('Generation directory already exists');
+  if (existing && (!pending || !existing.isDirectory())) throw restoreError('Generation directory already exists');
   if (!pending) {
     await writeEpochMarkerAtomic(dataDir, {
       state: 'restoring', epoch_gen: epochGen, activation_id: activationId, previous_gen: previousGen,
@@ -224,7 +233,7 @@ export async function restoreGenerationFromBackup({ dataDir, backupId, resume = 
   using db = openExistingDatabase({ dbPath, expectedEpochGen: epochGen, expectedActivationId: activationId });
   const { anchor, commit_seq } = inspectDatabase(db);
   if (anchor.source !== 'restore' || anchor.backup_id !== backupId || anchor.commit_seq !== commit_seq) {
-    throw new Error('Unexpected restore activation anchor');
+    throw restoreError('Unexpected restore activation anchor');
   }
   await writeEpochMarkerAtomic(dataDir, { state: 'active', epoch_gen: epochGen, activation_id: activationId });
   await crashHook?.('after_active');

@@ -30,13 +30,13 @@ export function validateEpochMarker(marker) {
   if (!Number.isSafeInteger(marker?.epoch_gen) || marker.epoch_gen < 1
       || typeof marker.activation_id !== 'string' || !marker.activation_id.trim()
       || !['active', 'restoring'].includes(marker.state)) {
-    throw new Error('Invalid epoch_gen.json');
+    throw Object.assign(new Error('Invalid epoch_gen.json'), { code: 'ERR_EPOCH_MARKER' });
   }
   if (marker.state === 'restoring' && (
     marker.previous_gen !== marker.epoch_gen - 1 || marker.previous_gen < 1
     || typeof marker.backup_id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(marker.backup_id)
     || typeof marker.backup_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(marker.backup_sha256)
-  )) throw new Error('Invalid restoring marker');
+  )) throw Object.assign(new Error('Invalid restoring marker'), { code: 'ERR_EPOCH_MARKER' });
   return marker;
 }
 
@@ -117,7 +117,7 @@ export async function readLatestBriefing(dataDir) {
     if (!latest) return unavailable('no_valid_briefing', '当前恢复代次没有有效的离线摘要。');
 
     const { generated_at, epoch_gen, commit_seq } = latest.briefing;
-    const notice = `截至 ${generated_at}，恢复代次 ${epoch_gen}，第 ${commit_seq} 次提交。当前服务离线，此后变化未知。`;
+    const notice = `截至 ${generated_at}，恢复代次 ${epoch_gen}，第 ${commit_seq} 次提交，此后变化未知。`;
     return { status: 'ok', ...latest, notice };
   }
   return unavailable('epoch_changed', '恢复代次持续切换，请稍后重试。');

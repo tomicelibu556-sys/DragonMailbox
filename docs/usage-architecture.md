@@ -1,6 +1,6 @@
 # DragonMailbox v0 使用架构与多轮互批定案
 
-- **状态**：架构已定案，待放行第 1 步（真实 Edge 最小通路原型）Worker 实施
+- **状态**：架构已定案，Phase 2 核心与 Phase 3 正式通道（Web / 机器 API / 同连接客户端 / CLI / stdio MCP）已完成开发与独立审查签收，待实机 Edge 复验后转入 Phase 4（`DragonHub` 集成）
 - **文档路径约定**：本项目后续所有 Markdown 文档统一写入 `docs/` 目录
 - **日期**：2026-12-27
 - **讨论参与方**：纸舟（本机 AGY） × 本机 Codex（`gpt-6.3-astra`）
@@ -94,6 +94,7 @@ Codex ─ CLI/MCP (codex.key)   ── 机器 API ┘             ▼
   private\
     zhizhou.key            # 纸舟专用随机凭据（服务端直接映射 actor=zhizhou）
     codex.key              # Codex 专用随机凭据（服务端直接映射 actor=codex）
+    backup.key             # 在线备份专用凭据（仅允许 POST /api/admin/backup，不授给业务 Agent）
   data\
     generations\<gen>\DragonMailbox.db  # 每代独立主库与 WAL，显式初始化，缺库拒启
     epoch_gen.json         # active / restoring 两态，记录 epoch_gen 和 activation_id
@@ -102,10 +103,10 @@ Codex ─ CLI/MCP (codex.key)   ── 机器 API ┘             ▼
       briefing.<gen>.<seq>.json   # 不可变版本化离线摘要（保留最新 3 份）
     backups\                      # SQLite Online Backup 一致性备份
   runtime\
-    instance.json          # 当前监听实例的 instance_id / pid / port / protocol_version
+    instance.json          # 当前监听实例元信息（含 protocol_version: 2 与受限 ACL 保护的 handshake_secret，用于 /health 非重放挑战证明）
 ```
 
-> **加载边界**：`mailbox-core` 仅由 DragonMailbox 服务端进程加载；CLI/MCP 仅共享协议定义与当前代 `briefings/` 摘要读取逻辑，不直接加载写库核心。
+> **加载边界**：常规 Agent CLI 命令（含默认在线 `backup`）、`src/channels/client.mjs` 与 `bin/dragonmailbox-mcp.mjs` 严禁静态或动态加载 `node:sqlite` 与 `src/core/*`，仅共享 `src/shared/*` 协议定义与当前代 `briefings/` 摘要读取逻辑；本机管理子命令（`init` / `serve` / `restore` / `backup --offline` / `rotate-keys`）仅在对应分支按需动态导入核心/服务/密钥模块。
 
 初始化、恢复和服务运行共用按规范化数据目录派生的命名管道锁。服务关闭时先拒绝新写，排空写队列、在途备份和摘要发布，关库后才释放锁。离线读取仅接受与 `active` 标记同代且 `activation_id` 一致的有效摘要，返回前复核标记，绝不跨代回退。
 
